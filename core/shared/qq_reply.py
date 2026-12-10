@@ -48,7 +48,7 @@ class QQReply:
                 # A timeout may already have reached QQ. Consume this attempt before I/O.
                 self.used += 1
                 try:
-                    return await send_func(prepared)
+                    result = await send_func(prepared)
                 except Exception as error:
                     if "不允许发送原生 markdown" not in str(error) or "markdown" not in prepared:
                         raise
@@ -56,7 +56,10 @@ class QQReply:
                     fallback.pop("markdown", None)
                     fallback["content"] = kwargs.get("plain_text", "")
                     fallback["msg_type"] = 0
-                    return await send_func(fallback)
+                    result = await send_func(fallback)
+                if result is None:
+                    raise RuntimeError("QQ 接口未确认发送结果，请查询已有任务，避免重复生成")
+                return result
         return reply
 
     async def send(self, chain, *, progress: bool = False):

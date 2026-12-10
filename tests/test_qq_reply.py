@@ -24,6 +24,7 @@ class Event:
         self.send_buffer = None
         self.sent = []
         self.failure = None
+        self.unconfirmed = False
         self.legacy_calls = 0
 
     def get_platform_name(self):
@@ -44,6 +45,8 @@ class Event:
                     error = self.failure
                     self.failure = None
                     raise error
+                if self.unconfirmed:
+                    return None
                 return {"id":"sent"}
             await self._send_with_markdown_fallback(send_func=post,payload=payload,plain_text=part,stream=None)
         self._has_send_oper = True
@@ -117,6 +120,14 @@ class QQReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.sent[1]["msg_type"],0)
         self.assertEqual(event.sent[0]["msg_id"],event.sent[1]["msg_id"])
         self.assertEqual(event.sent[0]["msg_seq"],event.sent[1]["msg_seq"])
+
+    async def test_unconfirmed_response_is_reported_without_an_active_resend(self):
+        event = Event()
+        event.unconfirmed = True
+        with self.assertRaises(RuntimeError):
+            await QQ.capture_reply(event).send(["result"])
+        self.assertEqual(len(event.sent),1)
+        self.assertEqual(event.sent[0]["msg_id"],"trigger")
 
     async def test_later_event_metadata_cannot_replace_the_captured_trigger(self):
         event = Event()
