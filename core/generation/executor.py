@@ -233,6 +233,14 @@ class GenerationExecutor:
         )
         self.task_manager.mark_generation_task_quota_settled(task_id)
 
+    async def _send_message(self, origin: str, chain: MessageChain, task_id: str | None = None):
+        record = self.task_manager.get_generation_task(task_id) if task_id else None
+        reply = getattr(record, "qq_reply", None)
+        if reply is not None:
+            await reply.send(chain)
+            return True
+        return await self.context.send_message(origin, chain)
+
     async def _do_generate_and_send(
         self,
         prompt: str,
@@ -279,9 +287,10 @@ class GenerationExecutor:
             self.task_manager.mark_generation_task_failed(task_id, error)
             if skip_direct_delivery:
                 return
-            sent = await self.context.send_message(
+            sent = await self._send_message(
                 unified_msg_origin,
                 MessageChain().message(format_generation_failure_message(error)),
+                task_id,
             )
             if sent:
                 self.task_manager.mark_generation_task_delivered(task_id)
@@ -308,9 +317,10 @@ class GenerationExecutor:
             )
             if skip_direct_delivery:
                 return
-            sent = await self.context.send_message(
+            sent = await self._send_message(
                 unified_msg_origin,
                 MessageChain().message(f"❌ 图片内容审核未通过: {image_reason}"),
+                task_id,
             )
             if sent:
                 self.task_manager.mark_generation_task_delivered(task_id)
@@ -348,6 +358,7 @@ class GenerationExecutor:
             unified_msg_origin,
             generated_file_paths,
             info_message=info_message,
+            task_id=task_id,
         )
         if send_errors:
             delivery_message = (
@@ -377,9 +388,13 @@ class GenerationExecutor:
         image_paths: list[str],
         *,
         info_message: str = "",
+        task_id: str | None = None,
     ) -> tuple[int, list[str]]:
         """Send generated images in configured batches."""
         max_per_message = max(1, self.config_manager.max_images_per_message)
+        record = self.task_manager.get_generation_task(task_id) if task_id else None
+        if getattr(record, "qq_reply", None) is not None:
+            max_per_message = 1
         total = len(image_paths)
         sent_batches = 0
         errors: list[str] = []
@@ -395,7 +410,7 @@ class GenerationExecutor:
 
             batch_index = start // max_per_message + 1
             try:
-                await self.context.send_message(unified_msg_origin, chain)
+                await self._send_message(unified_msg_origin, chain, task_id)
                 sent_batches += 1
             except Exception as exc:
                 error_message = (

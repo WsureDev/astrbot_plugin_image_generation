@@ -5,7 +5,10 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..shared.qq_reply import QQReply
 
 
 class GenerationTaskStatus(str, Enum):
@@ -129,6 +132,7 @@ class GenerationTaskRecord:
     quota_released: bool = False
     quota_settled: bool = False
     task: asyncio.Task | None = field(default=None, repr=False, compare=False)
+    qq_reply: QQReply | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_active(self) -> bool:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 from typing import Any
@@ -41,6 +42,7 @@ from ..shared.logging import (
     safe_log_text,
 )
 from ..shared.types import ImageCapability, ImageData
+from ..shared.qq_reply import ReplyContext
 from ..tasks.ids import new_task_id
 from ..tasks.models import GenerationTaskCreationError
 from .preset_text import (
@@ -726,7 +728,7 @@ class ImageTaskTool(FunctionTool[AstrAgentContext]):
         return "❌ 不支持的操作，请使用 list、detail 或 cancel"
 
 
-@pydantic_dataclass
+@pydantic_dataclass(config={"arbitrary_types_allowed": True})
 class DeliverySendMessageToUserTool(SendMessageToUserTool):
     """Proactive-delivery variant of `send_message_to_user`.
 
@@ -737,6 +739,7 @@ class DeliverySendMessageToUserTool(SendMessageToUserTool):
     within the same run.
     """
 
+    reply_context: ReplyContext | None = Field(default=None, exclude=True, repr=False)
     delivered: bool = False
     delivered_paths: list[str] = Field(default_factory=list)
     delivered_texts: list[str] = Field(default_factory=list)
@@ -782,7 +785,12 @@ class DeliverySendMessageToUserTool(SendMessageToUserTool):
                 "do not send it again."
             )
 
-        result = await super().call(context, **kwargs)
+        delivery_context = context
+        if self.reply_context is not None:
+            delivery_context = copy.copy(context)
+            delivery_context.context = copy.copy(context.context)
+            delivery_context.context.context = self.reply_context
+        result = await super().call(delivery_context, **kwargs)
         if isinstance(result, str) and result.lstrip().startswith("error"):
             return result
 

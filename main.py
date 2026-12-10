@@ -49,6 +49,7 @@ from .core.shared.logging import (
     safe_log_text,
 )
 from .core.shared.types import ImageCapability, ImageData
+from .core.shared.qq_reply import capture_reply
 from .core.tasks.ids import new_task_id
 from .core.tasks.manager import TaskManager
 from .core.tasks.models import (
@@ -354,6 +355,9 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 presets or [],
                 personas or [],
             )
+        reply = capture_reply(source_event)
+        if reply is not None and source_event.unified_msg_origin != unified_msg_origin:
+            raise GenerationTaskCreationError("reply_destination_mismatch", "回复事件与任务会话不一致")
         image_count = self.normalize_image_count(image_count)
         quota_date = ""
         if unified_msg_origin and image_count > 0:
@@ -417,6 +421,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             unified_msg_origin,
             is_admin=is_usage_limit_admin,
         )
+        record.qq_reply = reply
         if source == "LLM工具":
             self.llm_result_handler.attach_task_wakeup(
                 record,
@@ -674,6 +679,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 preset_label=preset_label,
                 presets=matched_presets,
                 personas=matched_personas,
+                source_event=event,
             )
             task_created = True
         except asyncio.CancelledError:

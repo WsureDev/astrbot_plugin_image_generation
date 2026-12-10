@@ -23,6 +23,7 @@ from astrbot.core.provider.entities import ProviderRequest
 from ..config.manager import ConfigManager
 from ..formatting.result import format_generation_failure_message
 from ..tasks.models import GenerationTaskRecord, GenerationTaskStatus
+from ..shared.qq_reply import ReplyContext
 from ..shared.logging import log_prefix, safe_log_error_body, safe_log_text
 from ..tasks.manager import TaskManager
 from .tools import DeliverySendMessageToUserTool
@@ -238,6 +239,13 @@ class LLMResultHandler:
         chain.message("\n" + "\n".join(info_parts))
         return chain
 
+    async def _send_message(self, record: GenerationTaskRecord, chain: MessageChain):
+        reply = getattr(record, "qq_reply", None)
+        if reply is not None:
+            await reply.send(chain)
+            return True
+        return await self.context.send_message(record.unified_msg_origin, chain)
+
     async def _send_fallback(
         self,
         record: GenerationTaskRecord,
@@ -259,7 +267,7 @@ class LLMResultHandler:
             f"{log_prefix('Task', record.task_id)} AI 处理生图结果失败，改为直接发送: {safe_log_text(reason, 200)}"
         )
         chain = self._build_fallback_chain(record)
-        sent = await self.context.send_message(record.unified_msg_origin, chain)
+        sent = await self._send_message(record, chain)
         if not sent:
             return ""
         # 失败兜底只发文字，此时不能把结果图片记成已送达。
@@ -324,7 +332,7 @@ class LLMResultHandler:
             for file_path in batch:
                 chain.file_image(file_path)
             try:
-                if await self.context.send_message(record.unified_msg_origin, chain):
+                if await self._send_message(record, chain):
                     sent_paths.extend(batch)
             except Exception as exc:
                 logger.error(
@@ -366,8 +374,8 @@ class LLMResultHandler:
                 )
                 return
         try:
-            if await self.context.send_message(
-                record.unified_msg_origin,
+            if await self._send_message(
+                record,
                 MessageChain().message(note),
             ):
                 logger.debug(
@@ -545,6 +553,8 @@ class LLMResultHandler:
                 )
 
         delivery_tool = DeliverySendMessageToUserTool()
+        if record.qq_reply is not None:
+            delivery_tool.reply_context = ReplyContext(self.context, record.qq_reply)
         req.func_tool = ToolSet()
         req.func_tool.add_tool(delivery_tool)
 
