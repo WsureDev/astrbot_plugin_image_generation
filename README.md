@@ -1,5 +1,7 @@
 # 通用生图插件 (Image Generation)
 
+本 fork 的 v1.7.1.post2 兼容 AstrBot 4.30.4：使用原生 Agent 唤醒事件、构建器与消息工具，保留原 QQ 消息的异步回复凭证；结果任务只读取会话快照，历史说明通过框架事件写入器追加。4.30 之前继续使用原有入口。
+
 ![:name](https://count.getloli.com/@astrbot_plugin_image_generation?name=astrbot_plugin_image_generation&theme=miku&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
 
 面向 AstrBot 的通用图像生成插件，支持多供应商、文生图、图生图、LLM 工具调用、预设/人设、任务队列、限流、历史记录和安全审核。

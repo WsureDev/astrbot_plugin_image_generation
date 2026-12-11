@@ -7,6 +7,8 @@ import json
 import os
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
+from copy import deepcopy
+from dataclasses import replace
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -15,17 +17,16 @@ from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.star import Context
 from astrbot.core.agent.message import TextPart
 from astrbot.core.agent.tool import ToolSet
-from astrbot.core.cron.events import CronMessageEvent
 from astrbot.core.db.po import Conversation
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.provider.entities import ProviderRequest
 
 from ..config.manager import ConfigManager
 from ..formatting.result import format_generation_failure_message
-from ..tasks.models import GenerationTaskRecord, GenerationTaskStatus
-from ..shared.qq_reply import ReplyContext
 from ..shared.logging import log_prefix, safe_log_error_body, safe_log_text
+from ..shared.qq_reply import ReplyContext
 from ..tasks.manager import TaskManager
+from ..tasks.models import GenerationTaskRecord, GenerationTaskStatus
 from .tools import DeliverySendMessageToUserTool
 
 IMAGE_GENERATION_TASK_WOKE_SYSTEM_PROMPT = (
@@ -412,6 +413,17 @@ class LLMResultHandler:
         if not conversation:
             return
         conversation_manager = self.context.conversation_manager
+        if callable(getattr(conversation_manager, "create_event_writer", None)):
+            from astrbot.core.utils.session_lock import session_lock_manager
+
+            async with session_lock_manager.acquire_lock(record.unified_msg_origin):
+                writer = await conversation_manager.create_event_writer(
+                    conversation.cid,
+                    unified_msg_origin=record.unified_msg_origin,
+                    link_display=False,
+                )
+                await writer.append_message({"role": "assistant", "content": note})
+            return
         latest = await conversation_manager.get_conversation(
             record.unified_msg_origin,
             conversation.cid,
@@ -478,32 +490,65 @@ class LLMResultHandler:
         source_event: AstrMessageEvent,
     ) -> None:
         """Run a proactive agent turn with the completed task result."""
-        from astrbot.core.astr_main_agent import (
-            MainAgentBuildConfig,
-            _get_session_conv,
-            build_main_agent,
-        )
+        native = callable(getattr(getattr(self.context, "agent", None), "run_turn", None))
+        if native:
+            from astrbot.core.agent_input import prepare_agent_input
+            from astrbot.core.astr_agent_runtime.main_agent.builder import (
+                build_main_agent,
+            )
+            from astrbot.core.astr_agent_runtime.main_agent.config import (
+                MainAgentBuildConfig,
+            )
+            from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+        else:
+            from astrbot.core.astr_main_agent import (
+                MainAgentBuildConfig,
+                _get_session_conv,
+                build_main_agent,
+            )
+            from astrbot.core.cron.events import CronMessageEvent
 
         session = MessageSession.from_str(record.unified_msg_origin)
-        cron_event = CronMessageEvent(
-            context=self.context,
-            session=session,
-            message=f"图像生成任务 {record.task_id} 已完成",
-            sender_id=(
-                str(source_event.get_self_id())
-                if hasattr(source_event, "get_self_id")
-                else "astrbot"
-            ),
-            sender_name="ImageGeneration",
-            message_type=session.message_type,
-        )
+        if native:
+            platform = self.context.get_platform_inst(session.platform_id)
+            if platform is None:
+                raise RuntimeError("生图结果的目标平台不可用")
+            cron_event = AgentWakeupEvent(
+                context=self.context,
+                session=session,
+                platform_meta=platform.meta(),
+                prompt=f"图像生成任务 {record.task_id} 已完成",
+                source="plugin",
+                source_id=record.task_id,
+                role=source_event.role,
+                source_event=source_event,
+            )
+        else:
+            cron_event = CronMessageEvent(
+                context=self.context,
+                session=session,
+                message=f"图像生成任务 {record.task_id} 已完成",
+                sender_id=(
+                    str(source_event.get_self_id())
+                    if hasattr(source_event, "get_self_id")
+                    else "astrbot"
+                ),
+                sender_name="ImageGeneration",
+                message_type=session.message_type,
+            )
         cron_event.role = source_event.role
         cron_event.plugins_name = source_event.plugins_name
 
         cfg = self.context.get_config(umo=record.unified_msg_origin)
         provider_settings = cfg.get("provider_settings", {})
         tool_call_timeout = provider_settings.get("tool_call_timeout", 120)
-        provider = self.context.get_using_provider(record.unified_msg_origin)
+        if native:
+            admitted = await prepare_agent_input(self.context, cron_event, streaming=False)
+            if admitted is None:
+                return
+            provider = await self.context.get_using_provider_async(record.unified_msg_origin)
+        else:
+            provider = self.context.get_using_provider(record.unified_msg_origin)
         supports_image_input = bool(
             provider
             and "image" in provider.provider_config.get("modalities", [])
@@ -515,10 +560,25 @@ class LLMResultHandler:
         )
 
         req = ProviderRequest()
-        req.conversation = await _get_session_conv(
-            event=cron_event,
-            plugin_context=self.context,
-        )
+        if native:
+            manager = self.context.conversation_manager
+            from astrbot.core.utils.session_lock import session_lock_manager
+
+            async with session_lock_manager.acquire_lock(record.unified_msg_origin):
+                cid = await manager.get_curr_conversation_id(record.unified_msg_origin)
+                if not cid:
+                    cid = await manager.new_conversation(
+                        record.unified_msg_origin, source_event.get_platform_id()
+                    )
+                req.conversation = await manager.get_conversation(record.unified_msg_origin, cid)
+        else:
+            req.conversation = await _get_session_conv(
+                event=cron_event,
+                plugin_context=self.context,
+            )
+        if req.conversation is None:
+            raise RuntimeError("生图结果的会话不可用")
+        conversation = req.conversation
         # 直接使用真实会话消息作为上下文：把历史压成文本塞进 system prompt 会让
         # system prompt 每轮都变，provider 的前缀缓存无法复用。
         history_context = json.loads(req.conversation.history or "[]")
@@ -558,22 +618,45 @@ class LLMResultHandler:
         req.func_tool = ToolSet()
         req.func_tool.add_tool(delivery_tool)
 
-        config = MainAgentBuildConfig(
-            tool_call_timeout=tool_call_timeout,
-            llm_safety_mode=False,
-            streaming_response=False,
-            provider_settings=provider_settings,
-            computer_use_runtime="none",
-            add_cron_tools=False,
-        )
-        result = await build_main_agent(
-            event=cron_event,
-            plugin_context=self.context,
-            config=config,
-            provider=provider,
-            req=req,
-            apply_reset=False,
-        )
+        if native:
+            config = replace(
+                MainAgentBuildConfig.from_config(deepcopy(dict(cfg))),
+                streaming_response=False,
+                computer_use_runtime="none",
+                add_cron_tools=False,
+                enable_message_delivery=True,
+            )
+        else:
+            config = MainAgentBuildConfig(
+                tool_call_timeout=tool_call_timeout,
+                llm_safety_mode=False,
+                streaming_response=False,
+                provider_settings=provider_settings,
+                computer_use_runtime="none",
+                add_cron_tools=False,
+            )
+        if native:
+            # This is a delivery turn over a read-only history snapshot. Do not
+            # let the native builder persist a fabricated user wakeup message.
+            req.conversation = None
+            result = await build_main_agent(
+                event=cron_event,
+                plugin_context=self.context,
+                config=config,
+                provider=provider,
+                req=req,
+                plugin_tools=admitted.plugin_tools,
+                plugin_skills=admitted.plugin_skills,
+            )
+        else:
+            result = await build_main_agent(
+                event=cron_event,
+                plugin_context=self.context,
+                config=config,
+                provider=provider,
+                req=req,
+                apply_reset=False,
+            )
         if not result:
             await self._send_fallback(record, reason="无法构建主 Agent")
             return
@@ -582,7 +665,12 @@ class LLMResultHandler:
         # Trim tools before reset so this proactive turn can only deliver results.
         result.provider_request.func_tool = ToolSet()
         result.provider_request.func_tool.add_tool(delivery_tool)
-        if result.reset_coro:
+        if native:
+            # Native builds reset immediately. Keep its request and resolver on
+            # the same delivery-only tool set after removing default tools.
+            result.agent_runner.run_context.tools = result.provider_request.func_tool
+            result.agent_runner.run_context.context.permissions = admitted.permissions
+        elif result.reset_coro:
             await result.reset_coro
 
         runner = result.agent_runner
@@ -652,7 +740,7 @@ class LLMResultHandler:
         with suppress(Exception):
             await self._save_task_note_to_history(
                 record=record,
-                conversation=req.conversation,
+                conversation=conversation,
                 note=summary_note,
                 token_usage=llm_resp.usage.total
                 if llm_resp and llm_resp.usage
